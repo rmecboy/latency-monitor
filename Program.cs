@@ -32,8 +32,8 @@ using WpfRectangle = System.Windows.Shapes.Rectangle;
 [assembly: System.Reflection.AssemblyTitle("LatencyMonitor")]
 [assembly: System.Reflection.AssemblyDescription("网络延迟与地域悬浮窗 (Google / Cloudflare / Oracle)")]
 [assembly: System.Reflection.AssemblyProduct("LatencyMonitor")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.3.0")]
 
 namespace LatencyMonitor
 {
@@ -63,6 +63,7 @@ namespace LatencyMonitor
         public double Opacity { get; set; }
         public bool Topmost { get; set; }
         public bool CompactHorizontal { get; set; }
+        public bool MinimalMode { get; set; }
         public bool ShowGeoLocation { get; set; }
         public int GeoIntervalMs { get; set; }
         public int GreenMaxMs { get; set; }
@@ -79,6 +80,7 @@ namespace LatencyMonitor
             Opacity = 0.92;
             Topmost = true;
             CompactHorizontal = false;
+            MinimalMode = false;
             ShowGeoLocation = true;
             GeoIntervalMs = 15000;
             GreenMaxMs = 800;
@@ -971,6 +973,7 @@ namespace LatencyMonitor
                 sb.AppendFormat(System.Globalization.CultureInfo.InvariantCulture, "  \"Opacity\": {0:0.##},\r\n", cfg.Opacity);
                 sb.AppendFormat("  \"Topmost\": {0},\r\n", cfg.Topmost ? "true" : "false");
                 sb.AppendFormat("  \"CompactHorizontal\": {0},\r\n", cfg.CompactHorizontal ? "true" : "false");
+                sb.AppendFormat("  \"MinimalMode\": {0},\r\n", cfg.MinimalMode ? "true" : "false");
                 sb.AppendFormat("  \"ShowGeoLocation\": {0},\r\n", cfg.ShowGeoLocation ? "true" : "false");
                 sb.AppendFormat("  \"GeoIntervalMs\": {0},\r\n", cfg.GeoIntervalMs);
                 sb.AppendFormat("  \"GreenMaxMs\": {0},\r\n", cfg.GreenMaxMs);
@@ -1096,7 +1099,7 @@ namespace LatencyMonitor
         {
             PositionWindowSafely();
             TriggerProbeAsync();
-            if (_config.ShowGeoLocation)
+            if (_config.ShowGeoLocation || _config.MinimalMode)
             {
                 TriggerGeoFetchAsync();
             }
@@ -1185,13 +1188,18 @@ namespace LatencyMonitor
                 Margin = new Thickness(10)
             };
 
+            double cornerRadius = _config.MinimalMode ? 13 : (_config.CompactHorizontal ? 16 : 12);
+            Thickness cardPadding = _config.MinimalMode
+                ? new Thickness(9, 4, 10, 4)
+                : (_config.CompactHorizontal ? new Thickness(11, 6, 11, 6) : new Thickness(12, 9, 12, 10));
+
             _cardBorder = new Border
             {
                 Background = BrushCardBg,
                 BorderBrush = BrushCardBorder,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(_config.CompactHorizontal ? 16 : 12),
-                Padding = _config.CompactHorizontal ? new Thickness(11, 6, 11, 6) : new Thickness(12, 9, 12, 10),
+                CornerRadius = new CornerRadius(cornerRadius),
+                Padding = cardPadding,
                 Effect = new DropShadowEffect
                 {
                     BlurRadius = 14,
@@ -1204,7 +1212,11 @@ namespace LatencyMonitor
 
             _cardBorder.MouseLeftButtonDown += OnCardMouseLeftButtonDown;
 
-            if (_config.CompactHorizontal)
+            if (_config.MinimalMode)
+            {
+                _cardBorder.Child = BuildMinimalHorizontalContent(oldByName);
+            }
+            else if (_config.CompactHorizontal)
             {
                 _cardBorder.Child = BuildHorizontalContent(oldByName);
             }
@@ -1212,6 +1224,8 @@ namespace LatencyMonitor
             {
                 _cardBorder.Child = BuildVerticalContent(oldByName);
             }
+
+            UpdateOverallPulseVisuals();
 
             rootGrid.Children.Add(_cardBorder);
             Content = rootGrid;
@@ -1290,9 +1304,9 @@ namespace LatencyMonitor
             _headerButtonsPanel.Children.Add(CreateMiniButton("↻", "立即测速并刷新地域", delegate
             {
                 TriggerProbeAsync();
-                if (_config.ShowGeoLocation) TriggerGeoFetchAsync();
+                if (_config.ShowGeoLocation || _config.MinimalMode) TriggerGeoFetchAsync();
             }));
-            _headerButtonsPanel.Children.Add(CreateMiniButton("⇄", "切换横向迷你条", delegate { ToggleCompactMode(); }));
+            _headerButtonsPanel.Children.Add(CreateMiniButton("⇄", "切换布局 (横向迷你条 / 精简胶囊)", delegate { ToggleCompactMode(); }));
             _headerButtonsPanel.Children.Add(CreateMiniButton("—", "隐藏到托盘", delegate { Hide(); UpdateTrayLabels(); }));
             _headerButtonsPanel.Children.Add(CreateMiniButton("×", "退出程序", delegate { ExitApp(); }));
 
@@ -1584,6 +1598,62 @@ namespace LatencyMonitor
             return bar;
         }
 
+        private UIElement BuildMinimalHorizontalContent(Dictionary<string, TargetState> oldByName)
+        {
+            _headerButtonsPanel = null;
+            _modeBadgeText = null;
+            _geoPinIcon = null;
+
+            // Preserve all target states so probing and hover tooltip continue seamlessly
+            for (int i = 0; i < _config.Targets.Count; i++)
+            {
+                var target = _config.Targets[i];
+                var state = new TargetState(target);
+                TargetState prev;
+                if (oldByName.TryGetValue(target.Name, out prev))
+                {
+                    state.History = prev.History;
+                    state.LastChecked = prev.LastChecked;
+                    state.LastResult = prev.LastResult;
+                }
+                _states.Add(state);
+            }
+
+            var pill = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = WpfBrushes.Transparent
+            };
+
+            _pulseDot = new Ellipse
+            {
+                Width = 7,
+                Height = 7,
+                Fill = BrushMuted,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            pill.Children.Add(_pulseDot);
+
+            _geoText = new TextBlock
+            {
+                Text = "定位中...",
+                FontFamily = FontUi,
+                FontSize = 11.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = BrushGeoText,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = 140
+            };
+            pill.Children.Add(_geoText);
+
+            _geoContainer = pill;
+            ApplyGeoVisuals();
+            return pill;
+        }
+
         private WpfPath CreateGeoPinIcon(double size)
         {
             return new WpfPath
@@ -1677,7 +1747,7 @@ namespace LatencyMonitor
             probeNowItem.Click += delegate
             {
                 TriggerProbeAsync();
-                if (_config.ShowGeoLocation) TriggerGeoFetchAsync();
+                if (_config.ShowGeoLocation || _config.MinimalMode) TriggerGeoFetchAsync();
             };
             menu.Items.Add(probeNowItem);
 
@@ -1720,12 +1790,11 @@ namespace LatencyMonitor
 
             menu.Items.Add(new Separator());
 
-            var layoutItem = new MenuItem
-            {
-                Header = _config.CompactHorizontal ? "切换为纵向卡片" : "切换为横向迷你条"
-            };
-            layoutItem.Click += delegate { ToggleCompactMode(); };
-            menu.Items.Add(layoutItem);
+            var layoutMenu = new MenuItem { Header = "界面布局" };
+            layoutMenu.Items.Add(CreateLayoutItem("纵向卡片", false, false));
+            layoutMenu.Items.Add(CreateLayoutItem("横向迷你条 (显示数值)", true, false));
+            layoutMenu.Items.Add(CreateLayoutItem("横向精简胶囊 (仅地区+状态色)", true, true));
+            menu.Items.Add(layoutMenu);
 
             var showGeoItem = new MenuItem
             {
@@ -1833,6 +1902,25 @@ namespace LatencyMonitor
             return item;
         }
 
+        private MenuItem CreateLayoutItem(string label, bool compactHorizontal, bool minimalMode)
+        {
+            bool isSelected = minimalMode
+                ? _config.MinimalMode
+                : (!_config.MinimalMode && _config.CompactHorizontal == compactHorizontal);
+
+            var item = new MenuItem
+            {
+                Header = label,
+                IsCheckable = true,
+                IsChecked = isSelected
+            };
+            item.Click += delegate
+            {
+                SetLayoutMode(compactHorizontal, minimalMode);
+            };
+            return item;
+        }
+
         private MenuItem CreateThresholdItem(string label, int greenMax, int yellowMax)
         {
             var item = new MenuItem
@@ -1847,6 +1935,7 @@ namespace LatencyMonitor
                 _config.YellowMaxMs = yellowMax;
                 ConfigManager.Save(_config);
                 foreach (var s in _states) ApplyStateVisuals(s);
+                UpdateOverallPulseVisuals();
                 _cardBorder.ContextMenu = BuildContextMenu();
             };
             return item;
@@ -1870,11 +1959,35 @@ namespace LatencyMonitor
             return item;
         }
 
-        private void ToggleCompactMode()
+        private void SetLayoutMode(bool compactHorizontal, bool minimalMode)
         {
-            _config.CompactHorizontal = !_config.CompactHorizontal;
+            _config.CompactHorizontal = compactHorizontal;
+            _config.MinimalMode = minimalMode;
             ConfigManager.Save(_config);
             RebuildUi();
+            if (minimalMode && _lastGeo == null)
+            {
+                TriggerGeoFetchAsync();
+            }
+        }
+
+        private void ToggleCompactMode()
+        {
+            if (!_config.CompactHorizontal && !_config.MinimalMode)
+            {
+                // Vertical -> Horizontal
+                SetLayoutMode(true, false);
+            }
+            else if (_config.CompactHorizontal && !_config.MinimalMode)
+            {
+                // Horizontal -> Minimal Horizontal Pill
+                SetLayoutMode(true, true);
+            }
+            else
+            {
+                // Minimal -> Vertical
+                SetLayoutMode(false, false);
+            }
         }
 
         private void SetClickThrough(bool enabled)
@@ -1922,7 +2035,7 @@ namespace LatencyMonitor
             }
             RebuildUi();
             TriggerProbeAsync();
-            if (_config.ShowGeoLocation)
+            if (_config.ShowGeoLocation || _config.MinimalMode)
             {
                 TriggerGeoFetchAsync();
             }
@@ -1943,7 +2056,7 @@ namespace LatencyMonitor
             };
             _geoTimer.Tick += delegate
             {
-                if (_config.ShowGeoLocation)
+                if (_config.ShowGeoLocation || _config.MinimalMode)
                 {
                     TriggerGeoFetchAsync();
                 }
@@ -1983,13 +2096,13 @@ namespace LatencyMonitor
 
             if (_lastGeo == null)
             {
-                _geoText.Text = "获取地域中...";
+                _geoText.Text = _config.MinimalMode ? "定位中..." : "获取地域中...";
                 _geoText.Foreground = BrushMuted;
                 if (_geoPinIcon != null) _geoPinIcon.Fill = BrushMuted;
             }
             else if (!_lastGeo.Success)
             {
-                _geoText.Text = "地域获取失败";
+                _geoText.Text = _config.MinimalMode ? "未知" : "地域获取失败";
                 _geoText.Foreground = BrushRed;
                 if (_geoPinIcon != null) _geoPinIcon.Fill = BrushRed;
             }
@@ -2002,7 +2115,107 @@ namespace LatencyMonitor
 
             if (_geoContainer != null)
             {
-                _geoContainer.ToolTip = _lastGeo != null ? _lastGeo.BuildTooltip() : "正在获取当前网络地域...";
+                _geoContainer.ToolTip = _config.MinimalMode
+                    ? BuildMinimalTooltip()
+                    : (_lastGeo != null ? _lastGeo.BuildTooltip() : "正在获取当前网络地域...");
+            }
+        }
+
+        private string BuildMinimalTooltip()
+        {
+            var sb = new StringBuilder();
+            if (_lastGeo != null && _lastGeo.Success)
+            {
+                sb.Append(_lastGeo.DisplayText);
+                if (!string.IsNullOrWhiteSpace(_lastGeo.Isp))
+                {
+                    sb.AppendFormat(" ({0})", _lastGeo.Isp);
+                }
+                sb.AppendLine();
+            }
+            else
+            {
+                sb.AppendLine("当前网络地域: 获取中...");
+            }
+
+            sb.AppendFormat("模式: {0}", (_config.Mode ?? "HTTPS").ToUpperInvariant());
+            for (int i = 0; i < _states.Count; i++)
+            {
+                var st = _states[i];
+                sb.AppendLine();
+                if (st.LastResult == null)
+                {
+                    sb.AppendFormat("{0}: -- ms", st.Config.Name);
+                }
+                else if (!st.LastResult.Success)
+                {
+                    sb.AppendFormat("{0}: 超时", st.Config.Name);
+                }
+                else
+                {
+                    sb.AppendFormat("{0}: {1} ms", st.Config.Name, st.LastResult.LatencyMs);
+                }
+            }
+            sb.AppendLine();
+            sb.Append("双击切换布局 · 右键打开菜单");
+            return sb.ToString();
+        }
+
+        private WpfBrush GetLatencyBrush(long ms)
+        {
+            if (ms < _config.GreenMaxMs)
+            {
+                return BrushGreen;
+            }
+            if (ms <= _config.YellowMaxMs)
+            {
+                return BrushAmber;
+            }
+            return BrushRed;
+        }
+
+        private void UpdateOverallPulseVisuals()
+        {
+            if (_pulseDot != null)
+            {
+                bool hasAnyResult = false;
+                bool anySuccess = false;
+                long bestMs = long.MaxValue;
+
+                for (int i = 0; i < _states.Count; i++)
+                {
+                    var res = _states[i].LastResult;
+                    if (res != null)
+                    {
+                        hasAnyResult = true;
+                        if (res.Success)
+                        {
+                            anySuccess = true;
+                            if (res.LatencyMs < bestMs)
+                            {
+                                bestMs = res.LatencyMs;
+                            }
+                        }
+                    }
+                }
+
+                if (!hasAnyResult)
+                {
+                    _pulseDot.Fill = BrushMuted;
+                }
+                else if (!anySuccess)
+                {
+                    _pulseDot.Fill = BrushRed;
+                }
+                else
+                {
+                    _pulseDot.Fill = GetLatencyBrush(bestMs);
+                }
+            }
+
+            if (_config.MinimalMode && _geoContainer != null)
+            {
+                _geoContainer.ToolTip = BuildMinimalTooltip();
             }
         }
 
@@ -2013,7 +2226,7 @@ namespace LatencyMonitor
 
             try
             {
-                if (_pulseDot != null)
+                if (_pulseDot != null && !_config.MinimalMode)
                 {
                     _pulseDot.Fill = BrushBadgeFg;
                 }
@@ -2031,20 +2244,15 @@ namespace LatencyMonitor
 
                 var results = await Task.WhenAll(tasks);
 
-                bool anySuccess = false;
                 for (int i = 0; i < snapshot.Count && i < results.Length; i++)
                 {
                     var state = snapshot[i];
                     var res = results[i];
-                    if (res.Success) anySuccess = true;
                     state.Record(res);
                     ApplyStateVisuals(state);
                 }
 
-                if (_pulseDot != null)
-                {
-                    _pulseDot.Fill = anySuccess ? BrushGreen : BrushRed;
-                }
+                UpdateOverallPulseVisuals();
             }
             catch
             {
@@ -2077,20 +2285,7 @@ namespace LatencyMonitor
                 long ms = state.LastResult.LatencyMs;
                 state.ValueText.Text = string.Format("{0} ms", ms);
 
-                WpfBrush colorBrush;
-                if (ms < _config.GreenMaxMs)
-                {
-                    colorBrush = BrushGreen;
-                }
-                else if (ms <= _config.YellowMaxMs)
-                {
-                    colorBrush = BrushAmber;
-                }
-                else
-                {
-                    colorBrush = BrushRed;
-                }
-
+                WpfBrush colorBrush = GetLatencyBrush(ms);
                 state.ValueText.Foreground = colorBrush;
                 state.StatusDot.Fill = colorBrush;
             }
@@ -2132,7 +2327,7 @@ namespace LatencyMonitor
             };
             menu.Items.Add(_trayClickThroughItem);
 
-            var layoutItem = new Forms.ToolStripMenuItem("切换横向/纵向布局");
+            var layoutItem = new Forms.ToolStripMenuItem("切换布局 (纵向/横向/精简)");
             layoutItem.Click += delegate
             {
                 Dispatcher.Invoke(new Action(ToggleCompactMode));

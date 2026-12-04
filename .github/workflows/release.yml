@@ -140,6 +140,13 @@ jobs:
 
             实时显示 **Google / Cloudflare / Oracle** 延迟（`< 800ms` 绿色）与当前网络地域（不显示 IP）。
 
+            ### v1.2.3 更新：Windows 横向精简胶囊模式
+
+            **Windows (`LatencyMonitor.exe`)**
+            - 新增**横向精简胶囊模式**（对标安卓 APK 收起胶囊）：仅显示 `● 延迟状态色圆点 + 当前地域`，大幅缩小桌面占用
+            - 状态色圆点跟随当前最优延迟与自定义颜色阈值（`GreenMaxMs` / `YellowMaxMs`）实时变色，鼠标悬停胶囊可预览地域、运营商及全部目标实时延迟
+            - 右键菜单新增**界面布局**子菜单（`纵向卡片` / `横向迷你条` / `横向精简胶囊`），左键双击悬浮窗可循环切换；自动写入 `config.json` 的 `MinimalMode`
+
             ### v1.2.2 更新：Windows 颜色阈值可调
 
             **Windows (`LatencyMonitor.exe`)**
