@@ -140,6 +140,13 @@ jobs:
 
             实时显示 **Google / Cloudflare / Oracle** 延迟（`< 800ms` 绿色）与当前网络地域（不显示 IP）。
 
+            ### v1.2.4 更新：Windows 开机自启动与代理端口可配置
+
+            **Windows (`LatencyMonitor.exe`)**
+            - 新增**开机自启动**开关（右键菜单与系统托盘菜单均可随时勾选，写入当前用户启动项，免管理员权限）
+            - 新增**代理设置**子菜单：支持在「跟随系统代理」、「代理软件端口（内置 Clash `7890` / Clash Verge `7897` / v2rayN `10809` / 混合端口 `10808` 预设及弹窗自定义任意端口）」和「直连」间一键切换
+            - 所选代理全链路作用于 HTTPS 测速、TCP CONNECT 测速及网络地域识别，并自动持久化到 `config.json` 的 `ProxyMode` / `ProxyAddress`
+
             ### v1.2.3 更新：Windows 横向精简胶囊模式
 
             **Windows (`LatencyMonitor.exe`)**

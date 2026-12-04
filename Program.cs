@@ -7,11 +7,13 @@ using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -32,8 +34,8 @@ using WpfRectangle = System.Windows.Shapes.Rectangle;
 [assembly: System.Reflection.AssemblyTitle("LatencyMonitor")]
 [assembly: System.Reflection.AssemblyDescription("网络延迟与地域悬浮窗 (Google / Cloudflare / Oracle)")]
 [assembly: System.Reflection.AssemblyProduct("LatencyMonitor")]
-[assembly: System.Reflection.AssemblyVersion("1.2.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.3.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.4.0")]
 
 namespace LatencyMonitor
 {
@@ -58,6 +60,8 @@ namespace LatencyMonitor
     public class AppConfig
     {
         public string Mode { get; set; }
+        public string ProxyMode { get; set; }
+        public string ProxyAddress { get; set; }
         public int IntervalMs { get; set; }
         public int TimeoutMs { get; set; }
         public double Opacity { get; set; }
@@ -75,6 +79,8 @@ namespace LatencyMonitor
         public AppConfig()
         {
             Mode = "HTTPS";
+            ProxyMode = "System";
+            ProxyAddress = "http://127.0.0.1:7890";
             IntervalMs = 2000;
             TimeoutMs = 3000;
             Opacity = 0.92;
@@ -210,6 +216,153 @@ namespace LatencyMonitor
         }
     }
 
+    public static class StartupManager
+    {
+        private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string ValueName = "LatencyMonitor";
+
+        public static string GetExecutablePath()
+        {
+            try
+            {
+                string loc = Assembly.GetExecutingAssembly().Location;
+                if (!string.IsNullOrWhiteSpace(loc)) return loc;
+            }
+            catch { }
+            return Process.GetCurrentProcess().MainModule.FileName;
+        }
+
+        public static bool IsEnabled()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
+                {
+                    if (key == null) return false;
+                    object val = key.GetValue(ValueName);
+                    return val != null && !string.IsNullOrWhiteSpace(val.ToString());
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool SetEnabled(bool enable, out string error)
+        {
+            error = null;
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                {
+                    if (key == null)
+                    {
+                        error = "无法打开 Windows 启动项注册表";
+                        return false;
+                    }
+                    if (enable)
+                    {
+                        string exePath = GetExecutablePath();
+                        key.SetValue(ValueName, string.Format("\"{0}\"", exePath));
+                    }
+                    else
+                    {
+                        key.DeleteValue(ValueName, false);
+                    }
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+    }
+
+    public static class ProxyHelper
+    {
+        public static string NormalizeMode(string proxyMode)
+        {
+            string m = (proxyMode ?? "System").Trim().ToUpperInvariant();
+            if (m == "DIRECT" || m == "NONE") return "Direct";
+            if (m == "CUSTOM" || m == "PORT") return "Custom";
+            return "System";
+        }
+
+        public static bool TryNormalizeAddress(string input, out string normalized)
+        {
+            normalized = "";
+            string s = (input ?? "").Trim();
+            if (string.IsNullOrEmpty(s)) return false;
+
+            int portOnly;
+            if (int.TryParse(s, out portOnly))
+            {
+                if (portOnly > 0 && portOnly <= 65535)
+                {
+                    normalized = string.Format("http://127.0.0.1:{0}", portOnly);
+                    return true;
+                }
+                return false;
+            }
+
+            if (s.IndexOf("://", StringComparison.Ordinal) < 0)
+            {
+                s = "http://" + s;
+            }
+
+            Uri uri;
+            if (Uri.TryCreate(s, UriKind.Absolute, out uri) && !string.IsNullOrEmpty(uri.Host) && uri.Port > 0 && uri.Port <= 65535)
+            {
+                normalized = string.Format("http://{0}:{1}", uri.Host, uri.Port);
+                return true;
+            }
+            return false;
+        }
+
+        public static string NormalizeAddressOrDefault(string input)
+        {
+            string norm;
+            if (TryNormalizeAddress(input, out norm)) return norm;
+            return "http://127.0.0.1:7890";
+        }
+
+        public static string FormatShortAddress(string proxyAddress)
+        {
+            string norm = NormalizeAddressOrDefault(proxyAddress);
+            Uri uri;
+            if (Uri.TryCreate(norm, UriKind.Absolute, out uri))
+            {
+                return string.Format("{0}:{1}", uri.Host, uri.Port);
+            }
+            return norm;
+        }
+
+        public static IWebProxy CreateWebProxy(string proxyMode, string proxyAddress)
+        {
+            string mode = NormalizeMode(proxyMode);
+            if (mode == "Direct")
+            {
+                return null;
+            }
+            if (mode == "Custom")
+            {
+                return new WebProxy(NormalizeAddressOrDefault(proxyAddress), false);
+            }
+            return WebRequest.GetSystemWebProxy();
+        }
+
+        public static string Describe(string proxyMode, string proxyAddress)
+        {
+            string mode = NormalizeMode(proxyMode);
+            if (mode == "Direct") return "直连";
+            if (mode == "Custom") return FormatShortAddress(proxyAddress);
+            return "系统代理";
+        }
+    }
+
     public static class LatencyProber
     {
         static LatencyProber()
@@ -227,21 +380,21 @@ namespace LatencyMonitor
             }
         }
 
-        public static async Task<ProbeResult> ProbeAsync(TargetConfig target, string mode, int timeoutMs)
+        public static async Task<ProbeResult> ProbeAsync(TargetConfig target, string mode, int timeoutMs, string proxyMode, string proxyAddress)
         {
             string normalizedMode = (mode ?? "HTTPS").Trim().ToUpperInvariant();
             if (normalizedMode == "TCP")
             {
-                return await ProbeTcpAsync(target, timeoutMs);
+                return await ProbeTcpAsync(target, timeoutMs, proxyMode, proxyAddress);
             }
             if (normalizedMode == "ICMP")
             {
                 return await ProbeIcmpAsync(target, timeoutMs);
             }
-            return await ProbeHttpAsync(target, timeoutMs);
+            return await ProbeHttpAsync(target, timeoutMs, proxyMode, proxyAddress);
         }
 
-        private static async Task<ProbeResult> ProbeHttpAsync(TargetConfig target, int timeoutMs)
+        private static async Task<ProbeResult> ProbeHttpAsync(TargetConfig target, int timeoutMs, string proxyMode, string proxyAddress)
         {
             string url = !string.IsNullOrWhiteSpace(target.Url)
                 ? target.Url
@@ -257,7 +410,7 @@ namespace LatencyMonitor
                 req.ReadWriteTimeout = timeoutMs;
                 req.AllowAutoRedirect = false;
                 req.KeepAlive = false;
-                req.Proxy = WebRequest.GetSystemWebProxy();
+                req.Proxy = ProxyHelper.CreateWebProxy(proxyMode, proxyAddress);
                 req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
                 var responseTask = req.GetResponseAsync();
@@ -320,7 +473,7 @@ namespace LatencyMonitor
             }
         }
 
-        private static async Task<ProbeResult> ProbeTcpAsync(TargetConfig target, int timeoutMs)
+        private static async Task<ProbeResult> ProbeTcpAsync(TargetConfig target, int timeoutMs, string proxyMode, string proxyAddress)
         {
             string host = target.Host;
             int port = target.Port > 0 ? target.Port : 443;
@@ -335,12 +488,22 @@ namespace LatencyMonitor
                 catch { }
             }
 
+            bool viaCustomProxy = ProxyHelper.NormalizeMode(proxyMode) == "Custom";
+            Uri proxyUri = null;
+            if (viaCustomProxy)
+            {
+                Uri.TryCreate(ProxyHelper.NormalizeAddressOrDefault(proxyAddress), UriKind.Absolute, out proxyUri);
+            }
+
             var sw = Stopwatch.StartNew();
             using (var client = new TcpClient())
             {
                 try
                 {
-                    var connectTask = client.ConnectAsync(host, port);
+                    string connectHost = (viaCustomProxy && proxyUri != null) ? proxyUri.Host : host;
+                    int connectPort = (viaCustomProxy && proxyUri != null) ? proxyUri.Port : port;
+
+                    var connectTask = client.ConnectAsync(connectHost, connectPort);
                     var delayTask = Task.Delay(timeoutMs);
                     var finished = await Task.WhenAny(connectTask, delayTask);
 
@@ -350,6 +513,47 @@ namespace LatencyMonitor
                     }
 
                     await connectTask;
+
+                    if (viaCustomProxy && proxyUri != null)
+                    {
+                        var stream = client.GetStream();
+                        string reqStr = string.Format("CONNECT {0}:{1} HTTP/1.1\r\nHost: {0}:{1}\r\nProxy-Connection: close\r\n\r\n", host, port);
+                        byte[] reqBytes = Encoding.ASCII.GetBytes(reqStr);
+                        var writeTask = stream.WriteAsync(reqBytes, 0, reqBytes.Length);
+                        if (await Task.WhenAny(writeTask, Task.Delay(timeoutMs)) != writeTask)
+                        {
+                            return new ProbeResult { Success = false, LatencyMs = -1, Detail = "代理超时" };
+                        }
+                        await writeTask;
+
+                        byte[] buf = new byte[256];
+                        var readTask = stream.ReadAsync(buf, 0, buf.Length);
+                        if (await Task.WhenAny(readTask, Task.Delay(timeoutMs)) != readTask)
+                        {
+                            return new ProbeResult { Success = false, LatencyMs = -1, Detail = "代理响应超时" };
+                        }
+                        int readCount = await readTask;
+                        if (readCount <= 0)
+                        {
+                            return new ProbeResult { Success = false, LatencyMs = -1, Detail = "代理关闭连接" };
+                        }
+                        string firstLine = Encoding.ASCII.GetString(buf, 0, readCount);
+                        int crlf = firstLine.IndexOf('\n');
+                        if (crlf > 0) firstLine = firstLine.Substring(0, crlf).Trim();
+                        if (firstLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
+                        {
+                            return new ProbeResult { Success = false, LatencyMs = -1, Detail = "代理拒绝: " + firstLine };
+                        }
+
+                        sw.Stop();
+                        return new ProbeResult
+                        {
+                            Success = true,
+                            LatencyMs = Math.Max(1, sw.ElapsedMilliseconds),
+                            Detail = string.Format("TCP CONNECT via {0}:{1}", proxyUri.Host, proxyUri.Port)
+                        };
+                    }
+
                     sw.Stop();
                     return new ProbeResult
                     {
@@ -543,28 +747,28 @@ namespace LatencyMonitor
             { "Nanjing", "南京" }, { "Suzhou", "苏州" }, { "Xi'an", "西安" }, { "Tianjin", "天津" }
         };
 
-        public static async Task<GeoLocationInfo> FetchAsync(int timeoutMs)
+        public static async Task<GeoLocationInfo> FetchAsync(int timeoutMs, string proxyMode, string proxyAddress)
         {
             int perCallTimeout = Math.Max(2500, Math.Min(timeoutMs, 4500));
 
             // 1. ip-api.com (native zh-CN)
-            var info = await TryIpApiAsync(perCallTimeout);
+            var info = await TryIpApiAsync(perCallTimeout, proxyMode, proxyAddress);
             if (info != null && info.Success) return info;
 
             // 2. api.ip.sb (reliable on proxy exit nodes)
-            info = await TryIpSbAsync(perCallTimeout);
+            info = await TryIpSbAsync(perCallTimeout, proxyMode, proxyAddress);
             if (info != null && info.Success) return info;
 
             // 3. ipwho.is (HTTPS, generous limit)
-            info = await TryIpWhoIsAsync(perCallTimeout);
+            info = await TryIpWhoIsAsync(perCallTimeout, proxyMode, proxyAddress);
             if (info != null && info.Success) return info;
 
             // 4. ipinfo.io (HTTPS)
-            info = await TryIpInfoAsync(perCallTimeout);
+            info = await TryIpInfoAsync(perCallTimeout, proxyMode, proxyAddress);
             if (info != null && info.Success) return info;
 
             // 5. Cloudflare trace (never rate-limited fallback)
-            info = await TryCloudflareTraceAsync(perCallTimeout);
+            info = await TryCloudflareTraceAsync(perCallTimeout, proxyMode, proxyAddress);
             if (info != null && info.Success) return info;
 
             return new GeoLocationInfo
@@ -575,7 +779,7 @@ namespace LatencyMonitor
             };
         }
 
-        private static async Task<string> HttpGetStringAsync(string url, int timeoutMs)
+        private static async Task<string> HttpGetStringAsync(string url, int timeoutMs, string proxyMode, string proxyAddress)
         {
             HttpWebRequest req = null;
             try
@@ -586,7 +790,7 @@ namespace LatencyMonitor
                 req.ReadWriteTimeout = timeoutMs;
                 req.AllowAutoRedirect = true;
                 req.KeepAlive = false;
-                req.Proxy = WebRequest.GetSystemWebProxy();
+                req.Proxy = ProxyHelper.CreateWebProxy(proxyMode, proxyAddress);
                 req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
                 var respTask = req.GetResponseAsync();
@@ -651,9 +855,9 @@ namespace LatencyMonitor
             return "";
         }
 
-        private static async Task<GeoLocationInfo> TryIpApiAsync(int timeoutMs)
+        private static async Task<GeoLocationInfo> TryIpApiAsync(int timeoutMs, string proxyMode, string proxyAddress)
         {
-            string body = await HttpGetStringAsync("http://ip-api.com/json/?lang=zh-CN&fields=status,country,countryCode,regionName,city,isp,as", timeoutMs);
+            string body = await HttpGetStringAsync("http://ip-api.com/json/?lang=zh-CN&fields=status,country,countryCode,regionName,city,isp,as", timeoutMs, proxyMode, proxyAddress);
             var dict = ParseJsonDict(body);
             if (dict == null) return null;
             if (!string.Equals(GetStr(dict, "status"), "success", StringComparison.OrdinalIgnoreCase)) return null;
@@ -669,9 +873,9 @@ namespace LatencyMonitor
             );
         }
 
-        private static async Task<GeoLocationInfo> TryIpSbAsync(int timeoutMs)
+        private static async Task<GeoLocationInfo> TryIpSbAsync(int timeoutMs, string proxyMode, string proxyAddress)
         {
-            string body = await HttpGetStringAsync("https://api.ip.sb/geoip", timeoutMs);
+            string body = await HttpGetStringAsync("https://api.ip.sb/geoip", timeoutMs, proxyMode, proxyAddress);
             var dict = ParseJsonDict(body);
             if (dict == null) return null;
 
@@ -693,9 +897,9 @@ namespace LatencyMonitor
             );
         }
 
-        private static async Task<GeoLocationInfo> TryIpWhoIsAsync(int timeoutMs)
+        private static async Task<GeoLocationInfo> TryIpWhoIsAsync(int timeoutMs, string proxyMode, string proxyAddress)
         {
-            string body = await HttpGetStringAsync("https://ipwho.is/", timeoutMs);
+            string body = await HttpGetStringAsync("https://ipwho.is/", timeoutMs, proxyMode, proxyAddress);
             var dict = ParseJsonDict(body);
             if (dict == null) return null;
 
@@ -728,9 +932,9 @@ namespace LatencyMonitor
             );
         }
 
-        private static async Task<GeoLocationInfo> TryIpInfoAsync(int timeoutMs)
+        private static async Task<GeoLocationInfo> TryIpInfoAsync(int timeoutMs, string proxyMode, string proxyAddress)
         {
-            string body = await HttpGetStringAsync("https://ipinfo.io/json", timeoutMs);
+            string body = await HttpGetStringAsync("https://ipinfo.io/json", timeoutMs, proxyMode, proxyAddress);
             var dict = ParseJsonDict(body);
             if (dict == null) return null;
 
@@ -749,9 +953,9 @@ namespace LatencyMonitor
             );
         }
 
-        private static async Task<GeoLocationInfo> TryCloudflareTraceAsync(int timeoutMs)
+        private static async Task<GeoLocationInfo> TryCloudflareTraceAsync(int timeoutMs, string proxyMode, string proxyAddress)
         {
-            string body = await HttpGetStringAsync("https://www.cloudflare.com/cdn-cgi/trace", timeoutMs);
+            string body = await HttpGetStringAsync("https://www.cloudflare.com/cdn-cgi/trace", timeoutMs, proxyMode, proxyAddress);
             if (string.IsNullOrWhiteSpace(body)) return null;
 
             string loc = "";
@@ -952,6 +1156,8 @@ namespace LatencyMonitor
                 if (cfg.YellowMaxMs < cfg.GreenMaxMs) cfg.YellowMaxMs = cfg.GreenMaxMs;
                 if (cfg.Opacity < 0.3 || cfg.Opacity > 1.0) cfg.Opacity = 0.92;
                 if (string.IsNullOrWhiteSpace(cfg.Mode)) cfg.Mode = "HTTPS";
+                cfg.ProxyMode = ProxyHelper.NormalizeMode(cfg.ProxyMode);
+                cfg.ProxyAddress = ProxyHelper.NormalizeAddressOrDefault(cfg.ProxyAddress);
                 return cfg;
             }
             catch
@@ -968,6 +1174,8 @@ namespace LatencyMonitor
                 var sb = new StringBuilder();
                 sb.AppendLine("{");
                 sb.AppendFormat("  \"Mode\": \"{0}\",\r\n", EscapeJson(cfg.Mode));
+                sb.AppendFormat("  \"ProxyMode\": \"{0}\",\r\n", EscapeJson(ProxyHelper.NormalizeMode(cfg.ProxyMode)));
+                sb.AppendFormat("  \"ProxyAddress\": \"{0}\",\r\n", EscapeJson(ProxyHelper.NormalizeAddressOrDefault(cfg.ProxyAddress)));
                 sb.AppendFormat("  \"IntervalMs\": {0},\r\n", cfg.IntervalMs);
                 sb.AppendFormat("  \"TimeoutMs\": {0},\r\n", cfg.TimeoutMs);
                 sb.AppendFormat(System.Globalization.CultureInfo.InvariantCulture, "  \"Opacity\": {0:0.##},\r\n", cfg.Opacity);
@@ -1048,6 +1256,7 @@ namespace LatencyMonitor
         private IntPtr _trayIconHandle = IntPtr.Zero;
         private Forms.ToolStripMenuItem _trayClickThroughItem;
         private Forms.ToolStripMenuItem _trayToggleVisibleItem;
+        private Forms.ToolStripMenuItem _trayAutoStartItem;
 
         // Color palette
         private static readonly WpfBrush BrushGreen = new SolidColorBrush(WpfColor.FromRgb(52, 211, 153));
@@ -1757,10 +1966,40 @@ namespace LatencyMonitor
 
             // Mode submenu
             var modeMenu = new MenuItem { Header = "测速模式" };
-            modeMenu.Items.Add(CreateModeItem("HTTPS (推荐 / 走系统代理)", "HTTPS"));
-            modeMenu.Items.Add(CreateModeItem("TCP (443 端口直连)", "TCP"));
+            modeMenu.Items.Add(CreateModeItem("HTTPS (推荐)", "HTTPS"));
+            modeMenu.Items.Add(CreateModeItem("TCP (443 端口)", "TCP"));
             modeMenu.Items.Add(CreateModeItem("ICMP (传统 Ping)", "ICMP"));
             menu.Items.Add(modeMenu);
+
+            // Proxy submenu
+            string curProxyMode = ProxyHelper.NormalizeMode(_config.ProxyMode);
+            string curProxyShort = ProxyHelper.FormatShortAddress(_config.ProxyAddress);
+            var proxyMenu = new MenuItem { Header = string.Format("代理设置 ({0})", ProxyHelper.Describe(_config.ProxyMode, _config.ProxyAddress)) };
+            proxyMenu.Items.Add(CreateProxyModeItem("跟随系统代理 (默认)", "System", null));
+            proxyMenu.Items.Add(new Separator());
+            proxyMenu.Items.Add(CreateProxyModeItem("代理端口: 127.0.0.1:7890 (Clash)", "Custom", "http://127.0.0.1:7890"));
+            proxyMenu.Items.Add(CreateProxyModeItem("代理端口: 127.0.0.1:7897 (Clash Verge)", "Custom", "http://127.0.0.1:7897"));
+            proxyMenu.Items.Add(CreateProxyModeItem("代理端口: 127.0.0.1:10809 (v2rayN HTTP)", "Custom", "http://127.0.0.1:10809"));
+            proxyMenu.Items.Add(CreateProxyModeItem("代理端口: 127.0.0.1:10808 (混合端口)", "Custom", "http://127.0.0.1:10808"));
+
+            bool isNonPresetCustom = curProxyMode == "Custom"
+                && curProxyShort != "127.0.0.1:7890"
+                && curProxyShort != "127.0.0.1:7897"
+                && curProxyShort != "127.0.0.1:10809"
+                && curProxyShort != "127.0.0.1:10808";
+            var customProxyItem = new MenuItem
+            {
+                Header = isNonPresetCustom
+                    ? string.Format("自定义代理端口 ({0})...", curProxyShort)
+                    : "自定义代理端口...",
+                IsCheckable = isNonPresetCustom,
+                IsChecked = isNonPresetCustom
+            };
+            customProxyItem.Click += delegate { ShowCustomProxyDialog(); };
+            proxyMenu.Items.Add(customProxyItem);
+            proxyMenu.Items.Add(new Separator());
+            proxyMenu.Items.Add(CreateProxyModeItem("不走代理 (直连)", "Direct", null));
+            menu.Items.Add(proxyMenu);
 
             // Interval submenu
             var intervalMenu = new MenuItem { Header = "刷新频率" };
@@ -1835,6 +2074,18 @@ namespace LatencyMonitor
             clickThroughItem.Click += delegate { SetClickThrough(true); };
             menu.Items.Add(clickThroughItem);
 
+            var autoStartItem = new MenuItem
+            {
+                Header = "开机自启动",
+                IsCheckable = true,
+                IsChecked = StartupManager.IsEnabled()
+            };
+            autoStartItem.Click += delegate
+            {
+                ToggleAutoStart(autoStartItem.IsChecked);
+            };
+            menu.Items.Add(autoStartItem);
+
             menu.Items.Add(new Separator());
 
             var editCfgItem = new MenuItem { Header = "编辑配置文件 (config.json)" };
@@ -1879,6 +2130,180 @@ namespace LatencyMonitor
                 TriggerProbeAsync();
             };
             return item;
+        }
+
+        private MenuItem CreateProxyModeItem(string label, string proxyMode, string proxyAddress)
+        {
+            string curMode = ProxyHelper.NormalizeMode(_config.ProxyMode);
+            string targetMode = ProxyHelper.NormalizeMode(proxyMode);
+            bool isChecked = false;
+            if (curMode == targetMode)
+            {
+                if (targetMode == "Custom")
+                {
+                    isChecked = string.Equals(
+                        ProxyHelper.FormatShortAddress(_config.ProxyAddress),
+                        ProxyHelper.FormatShortAddress(proxyAddress),
+                        StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    isChecked = true;
+                }
+            }
+
+            var item = new MenuItem
+            {
+                Header = label,
+                IsCheckable = true,
+                IsChecked = isChecked
+            };
+            item.Click += delegate
+            {
+                SetProxySettings(targetMode, proxyAddress);
+            };
+            return item;
+        }
+
+        private void SetProxySettings(string proxyMode, string proxyAddress)
+        {
+            _config.ProxyMode = ProxyHelper.NormalizeMode(proxyMode);
+            if (!string.IsNullOrWhiteSpace(proxyAddress))
+            {
+                _config.ProxyAddress = ProxyHelper.NormalizeAddressOrDefault(proxyAddress);
+            }
+            ConfigManager.Save(_config);
+
+            foreach (var s in _states)
+            {
+                s.History.Clear();
+                s.LastResult = null;
+                ApplyStateVisuals(s);
+            }
+            _lastGeo = null;
+            ApplyGeoVisuals();
+            UpdateOverallPulseVisuals();
+            _cardBorder.ContextMenu = BuildContextMenu();
+
+            TriggerProbeAsync();
+            if (_config.ShowGeoLocation || _config.MinimalMode)
+            {
+                TriggerGeoFetchAsync();
+            }
+        }
+
+        private void ShowCustomProxyDialog()
+        {
+            var dlg = new Window
+            {
+                Title = "自定义代理软件端口",
+                Width = 340,
+                Height = 165,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                ResizeMode = ResizeMode.NoResize,
+                Topmost = true,
+                Background = new SolidColorBrush(WpfColor.FromRgb(22, 26, 35)),
+                Foreground = BrushName
+            };
+
+            var panel = new StackPanel
+            {
+                Margin = new Thickness(16, 14, 16, 14)
+            };
+
+            panel.Children.Add(new TextBlock
+            {
+                Text = "输入代理软件本地端口或地址（如 7890 或 127.0.0.1:7897）：",
+                FontFamily = FontUi,
+                FontSize = 12,
+                Foreground = BrushGeoText,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+
+            var inputBox = new TextBox
+            {
+                Text = ProxyHelper.FormatShortAddress(_config.ProxyAddress),
+                FontFamily = FontMono,
+                FontSize = 13,
+                Padding = new Thickness(6, 4, 6, 4),
+                Background = new SolidColorBrush(WpfColor.FromRgb(15, 18, 25)),
+                Foreground = BrushName,
+                CaretBrush = BrushGreen,
+                BorderBrush = BrushCardBorder,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            panel.Children.Add(inputBox);
+
+            var btnRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+
+            var cancelBtn = new Button
+            {
+                Content = "取消",
+                Width = 68,
+                Height = 28,
+                Margin = new Thickness(0, 0, 8, 0),
+                IsCancel = true
+            };
+            var okBtn = new Button
+            {
+                Content = "确定",
+                Width = 68,
+                Height = 28,
+                IsDefault = true
+            };
+            okBtn.Click += delegate
+            {
+                string normalized;
+                if (!ProxyHelper.TryNormalizeAddress(inputBox.Text, out normalized))
+                {
+                    MessageBox.Show(dlg, "格式无效，请输入端口号（如 7890）或 地址:端口（如 127.0.0.1:7897）。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                dlg.DialogResult = true;
+                dlg.Close();
+            };
+
+            btnRow.Children.Add(cancelBtn);
+            btnRow.Children.Add(okBtn);
+            panel.Children.Add(btnRow);
+
+            dlg.Content = panel;
+            dlg.Loaded += delegate
+            {
+                inputBox.Focus();
+                inputBox.SelectAll();
+            };
+
+            bool? res = dlg.ShowDialog();
+            if (res == true)
+            {
+                string normalized;
+                if (ProxyHelper.TryNormalizeAddress(inputBox.Text, out normalized))
+                {
+                    SetProxySettings("Custom", normalized);
+                }
+            }
+        }
+
+        private void ToggleAutoStart(bool enable)
+        {
+            string err;
+            bool ok = StartupManager.SetEnabled(enable, out err);
+            if (!ok)
+            {
+                MessageBox.Show(this, "设置开机自启动失败：" + (err ?? "未知错误"), "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            else if (_trayIcon != null)
+            {
+                _trayIcon.ShowBalloonTip(2000, "网络延迟悬浮窗", enable ? "已开启开机自启动。" : "已关闭开机自启动。", Forms.ToolTipIcon.Info);
+            }
+            _cardBorder.ContextMenu = BuildContextMenu();
+            UpdateTrayLabels();
         }
 
         private MenuItem CreateIntervalItem(string label, int ms)
@@ -2072,7 +2497,9 @@ namespace LatencyMonitor
             try
             {
                 int timeoutMs = _config.TimeoutMs;
-                var info = await Task.Run(delegate { return GeoLocationFetcher.FetchAsync(timeoutMs); });
+                string proxyMode = _config.ProxyMode;
+                string proxyAddress = _config.ProxyAddress;
+                var info = await Task.Run(delegate { return GeoLocationFetcher.FetchAsync(timeoutMs, proxyMode, proxyAddress); });
                 if (info != null)
                 {
                     // If a transient error occurs after we already had a valid geo, keep showing failure only if needed or update
@@ -2138,7 +2565,9 @@ namespace LatencyMonitor
                 sb.AppendLine("当前网络地域: 获取中...");
             }
 
-            sb.AppendFormat("模式: {0}", (_config.Mode ?? "HTTPS").ToUpperInvariant());
+            sb.AppendFormat("模式: {0} | 代理: {1}",
+                (_config.Mode ?? "HTTPS").ToUpperInvariant(),
+                ProxyHelper.Describe(_config.ProxyMode, _config.ProxyAddress));
             for (int i = 0; i < _states.Count; i++)
             {
                 var st = _states[i];
@@ -2233,13 +2662,15 @@ namespace LatencyMonitor
 
                 string mode = _config.Mode;
                 int timeoutMs = _config.TimeoutMs;
+                string proxyMode = _config.ProxyMode;
+                string proxyAddress = _config.ProxyAddress;
                 var snapshot = new List<TargetState>(_states);
 
                 var tasks = new List<Task<ProbeResult>>();
                 for (int i = 0; i < snapshot.Count; i++)
                 {
                     var target = snapshot[i].Config;
-                    tasks.Add(Task.Run(delegate { return LatencyProber.ProbeAsync(target, mode, timeoutMs); }));
+                    tasks.Add(Task.Run(delegate { return LatencyProber.ProbeAsync(target, mode, timeoutMs, proxyMode, proxyAddress); }));
                 }
 
                 var results = await Task.WhenAll(tasks);
@@ -2327,6 +2758,15 @@ namespace LatencyMonitor
             };
             menu.Items.Add(_trayClickThroughItem);
 
+            _trayAutoStartItem = new Forms.ToolStripMenuItem("开机自启动");
+            _trayAutoStartItem.CheckOnClick = false;
+            _trayAutoStartItem.Checked = StartupManager.IsEnabled();
+            _trayAutoStartItem.Click += delegate
+            {
+                Dispatcher.Invoke(new Action(delegate { ToggleAutoStart(!StartupManager.IsEnabled()); }));
+            };
+            menu.Items.Add(_trayAutoStartItem);
+
             var layoutItem = new Forms.ToolStripMenuItem("切换布局 (纵向/横向/精简)");
             layoutItem.Click += delegate
             {
@@ -2407,6 +2847,10 @@ namespace LatencyMonitor
             {
                 _trayClickThroughItem.Checked = _clickThrough;
             }
+            if (_trayAutoStartItem != null)
+            {
+                _trayAutoStartItem.Checked = StartupManager.IsEnabled();
+            }
         }
 
         private void ExitApp()
@@ -2443,12 +2887,13 @@ namespace LatencyMonitor
             if (args != null && args.Length > 0 && string.Equals(args[0], "--test", StringComparison.OrdinalIgnoreCase))
             {
                 var cfg = ConfigManager.Load();
+                Console.WriteLine(string.Format("Proxy: {0} ({1})", cfg.ProxyMode, ProxyHelper.Describe(cfg.ProxyMode, cfg.ProxyAddress)));
                 foreach (var t in cfg.Targets)
                 {
-                    var res = LatencyProber.ProbeAsync(t, cfg.Mode, cfg.TimeoutMs).GetAwaiter().GetResult();
+                    var res = LatencyProber.ProbeAsync(t, cfg.Mode, cfg.TimeoutMs, cfg.ProxyMode, cfg.ProxyAddress).GetAwaiter().GetResult();
                     Console.WriteLine(string.Format("{0}: success={1}, ms={2}, detail={3}", t.Name, res.Success, res.LatencyMs, res.Detail));
                 }
-                var geo = GeoLocationFetcher.FetchAsync(cfg.TimeoutMs).GetAwaiter().GetResult();
+                var geo = GeoLocationFetcher.FetchAsync(cfg.TimeoutMs, cfg.ProxyMode, cfg.ProxyAddress).GetAwaiter().GetResult();
                 Console.WriteLine(string.Format("Geo: success={0}, display={1}, source={2}, isp={3}, asn={4}",
                     geo.Success, geo.DisplayText, geo.Source, geo.Isp, geo.Asn));
                 return;
